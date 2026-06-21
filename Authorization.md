@@ -14,12 +14,31 @@ The schema lives in a Postgres schema called `acl` and contains:
 |---|---|
 | `users` | Lazily upserted from JWT on first sight. FK anchor for memberships. |
 | `organizations` | Top-level grouping. Identified by `slug` (string) or `id` (bigint). |
-| `permissions` | Global permission catalog. Populated by services on boot. |
+| `permissions` | Global permission catalog. Populated by services on boot. Each row has a `visibility` (`platform_only`/`shared`/`tenant_only`) and a localized JSONB `description`. |
 | `roles` | Per-org (or global template). Links to permissions via `role_permissions`. |
 | `role_permissions` | Many-to-many join between roles and permissions. |
-| `memberships` | One row per (user, org). Links user to a role in that org. `UNIQUE(user_id, organization_id)` enforces single-role per (user, org) in v1. |
+| `memberships` | One row per (user, org, role). Links a user to a role in an org. `UNIQUE(user_id, organization_id, role_id)` — a user may hold **multiple roles** per (user, org); the resolved `AuthContext.perms` is the **union** of all active roles' permissions. |
 | `membership_invitations` | Pending invitations for non-member users. |
 | `auth_audit_log` | Append-only log of ACL mutations. |
+| `services` | Service registry. Split ownership: each service self-registers its identity (`name` + translatable JSONB `display_label`) via `pkg-auth-sync-catalog`; the vendor sets `auto_provision` / `saas_available` flags via `pkg-auth-sync-services` (flag overlay — no clobber, no prune by default). |
+| `organization_services` | Per-org service entitlements driving the default-deny service guard. |
+
+### Permission visibility & the service guard
+
+`permissions.visibility` controls which role builders may use a permission:
+`platform_only` (platform org only), `shared` (everywhere, default), and
+`tenant_only` (normal orgs only — **hidden from the platform org**). The catalog
+repo's `scope=` filter maps to this: `"platform"` → platform_only ∪ shared,
+`"tenant"`/`"org"` → shared ∪ tenant_only.
+
+The **service guard** (`ResolveAuthContextUseCase` with `org_service_repo` +
+`catalog_repo` + `platform_org_id`) filters a user's resolved permissions down
+to the services their org has enabled in `organization_services`
+(**default-deny** — a perm whose owning service is not enabled is dropped). The
+platform org bypasses the guard. New orgs get `auto_provision` services via
+`ProvisionDefaultServicesUseCase`; platform admins toggle `saas_available`
+services via `SetOrganizationServiceUseCase`. See
+[Upgrade-Service-Guard](Upgrade-Service-Guard.md) for wiring.
 
 ### Applying migrations
 
@@ -40,6 +59,10 @@ config.set_main_option(
 
 Then: `alembic upgrade pkg_auth_acl@head`
 
+The bundled revision chain runs `pkg_auth_acl_0001` (initial) through `0005`,
+including `0003` (permission visibility), `0004` (localized JSONB `description`),
+and `0005` (`services` + `organization_services` tables).
+
 Other services don't run migrations — they connect to the same database the users service migrated.
 
 ## Core concepts
@@ -53,11 +76,12 @@ The hot-path authorization primitive. Built once per request by `ResolveAuthCont
 class AuthContext:
     user_id: UserId
     organization_id: OrgId
-    role_name: RoleName
+    role_names: frozenset[str]
     perms: frozenset[str]
 
     def has(self, perm: str) -> bool: ...
     def require(self, perm: str) -> None: ...  # raises MissingPermission
+    def has_role(self, role: str) -> bool: ...
 ```
 
 ### Permission keys
@@ -80,8 +104,9 @@ the `permissions` table only.
 - **Runtime role** — `SELECT` on all ACL tables. Used by the long-running
   process. No writes, ever.
 - **Sync role** — `SELECT` on ACL tables + `INSERT, UPDATE, DELETE` on
-  `permissions` only. Used exclusively by the init container. Can have a
-  short lease TTL (minutes).
+  `permissions`, plus `INSERT, UPDATE` on `services` (for self-registration —
+  see below; never the vendor flags). Used exclusively by the init container.
+  Can have a short lease TTL (minutes).
 
 **CLI usage:**
 
@@ -89,8 +114,23 @@ the `permissions` table only.
 pkg-auth-sync-catalog \
     --service courses \
     --catalog courses.domain.permissions:CATALOG \
+    --service-manifest courses.domain.permissions:SERVICE \
     --db-url "$ACL_DATABASE_URL"
 ```
+
+With `--service-manifest`, the service **self-registers its identity** — its
+`name` and a translatable JSONB `display_label` taken from a `ServiceManifest`:
+
+```python
+# courses/domain/permissions.py
+from pkg_auth.authorization import ServiceManifest
+SERVICE = ServiceManifest.make("courses", {"en": "Courses", "ar": "الدورات"})
+```
+
+This inserts/updates the service's own `services` row with safe default flags;
+it **never** touches the vendor-owned `auto_provision` / `saas_available` (those
+stay with `pkg-auth-sync-services`). The manifest name must match `--service`.
+Omitting `--service-manifest` still ensures a bare identity row (name only).
 
 `--dry-run` prints the diff (`to add`, `to prune`) without writing — useful
 the first time you run sync against an existing database.
